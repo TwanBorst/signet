@@ -28,7 +28,7 @@ spec:
                   description: Optional PEM-encoded CA bundle.
                 dnsNames:
                   type: array
-                  description: Optional DNS domain suffix allowlist.
+                  description: Optional DNS suffix allowlist; a leading wildcard matches subdomains at any depth. Empty disables DNS name validation.
                   items:
                     type: string
             status:
