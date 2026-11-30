@@ -109,8 +109,8 @@ func validDNS(name string, wildcard bool) bool {
 
 func ValidatePolicy(policy api.IssuerSpec) error {
 	for _, domain := range policy.DNSNames {
-		if !validDNS(domain, false) {
-			return errors.New("allowlist domains must be lowercase DNS suffixes without wildcards")
+		if !validDNS(domain, true) {
+			return errors.New("allowlist domains must be lowercase DNS suffixes with an optional leading wildcard")
 		}
 	}
 	if policy.CABundle != "" {
@@ -125,6 +125,19 @@ func ValidatePolicy(policy api.IssuerSpec) error {
 		}
 	}
 	return nil
+}
+
+// RequestDNSNames extracts untrusted display metadata even when policy validation fails.
+func RequestDNSNames(cr *cmapi.CertificateRequest) ([]string, error) {
+	b, err := blocks(cr.Spec.Request, "CERTIFICATE REQUEST")
+	if err != nil || len(b) != 1 {
+		return nil, errors.New("exactly one PEM CSR is required")
+	}
+	csr, err := x509.ParseCertificateRequest(b[0])
+	if err != nil {
+		return nil, errors.New("malformed CSR")
+	}
+	return csr.DNSNames, nil
 }
 
 func Template(cr *cmapi.CertificateRequest, policy api.IssuerSpec) (*x509.Certificate, error) {
@@ -160,16 +173,20 @@ func Template(cr *cmapi.CertificateRequest, policy api.IssuerSpec) (*x509.Certif
 		names = append(names, csr.Subject.CommonName)
 	}
 	for _, name := range names {
-		if !validDNS(name, true) {
-			return nil, errors.New("invalid DNS name or multi-level wildcard")
-		}
 		if len(policy.DNSNames) == 0 {
 			continue
+		}
+		if !validDNS(name, true) {
+			return nil, errors.New("invalid DNS name or multi-level wildcard")
 		}
 		host := strings.TrimPrefix(name, "*.")
 		allowed := false
 		for _, d := range policy.DNSNames {
-			allowed = allowed || host == d || strings.HasSuffix(host, "."+d)
+			if suffix, wildcard := strings.CutPrefix(d, "*."); wildcard {
+				allowed = allowed || strings.HasSuffix(host, "."+suffix) || (strings.HasPrefix(name, "*.") && host == suffix)
+			} else {
+				allowed = allowed || host == d || strings.HasSuffix(host, "."+d)
+			}
 		}
 		if !allowed {
 			return nil, errors.New("DNS name is outside issuer allowlist")

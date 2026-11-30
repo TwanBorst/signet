@@ -142,16 +142,21 @@ An entry of `example.com` allows `example.com`, `app.example.com`,
 `app.team.example.com` and `*.example.com`, but not `otherexample.com`.
 Multiple suffixes are alternatives: a requested name must match at least one.
 
-Use lowercase DNS suffixes without a wildcard prefix or trailing dot in the
-allowlist itself. Wildcards are allowed in requested certificate names only
-as a single leading `*.`. The policy checks every DNS SAN and any nonempty
-Common Name. With a nonempty allowlist, requests containing IP, email or URI
-SANs are rejected.
+An entry of `*.example.com` allows subdomains at any depth, such as
+`app.example.com` and `app.team.example.com`, and wildcard certificate names
+such as `*.example.com`, but not the apex `example.com` itself.
+Use lowercase DNS suffixes without a trailing dot, optionally with one leading
+`*.` in the allowlist. With a nonempty allowlist, requested wildcard names
+must also have only one leading `*.`. The policy checks every DNS SAN and
+any nonempty Common Name. Requests containing IP, email or URI SANs are
+rejected.
 
-Omitting `dnsNames` or setting it to `[]` removes the DNS suffix restriction
-and does not prohibit IP, email or URI SANs. Other request and certificate
+Omitting `dnsNames` or setting it to `[]` disables DNS name validation and
+does not prohibit IP, email or URI SANs. Other request and certificate
 validation still applies. Configure an explicit allowlist when domain
-restrictions are required.
+restrictions are required. For rejected requests, Signet retains DNS SANs
+as untrusted display metadata when the CSR can be parsed; previously rejected
+requests cannot be backfilled if their CSR was not retained.
 
 ### `spec.caBundle`
 

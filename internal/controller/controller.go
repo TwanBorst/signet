@@ -144,11 +144,16 @@ func (c *Controller) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 	}
 	template, validationErr := pki.Template(&cr, spec)
 	if validationErr != nil {
-		if err := c.Store.Record(ctx, string(cr.UID), "system:approver", "approval", "failure", validationErr.Error()); err != nil {
+		dnsNames, dnsErr := pki.RequestDNSNames(&cr)
+		reason := validationErr.Error()
+		if dnsErr != nil {
+			reason += "; DNS names unavailable: " + dnsErr.Error()
+		}
+		if err := c.Store.Record(ctx, string(cr.UID), "system:approver", "approval", "failure", reason); err != nil {
 			return ctrl.Result{}, err
 		}
 		if err := c.Store.Ensure(ctx, store.Request{UID: string(cr.UID), Name: cr.Name, Namespace: cr.Namespace,
-			IssuerKind: cr.Spec.IssuerRef.Kind, IssuerName: cr.Spec.IssuerRef.Name, State: "failed", Reason: validationErr.Error()},
+			IssuerKind: cr.Spec.IssuerRef.Kind, IssuerName: cr.Spec.IssuerRef.Name, DNSNames: dnsNames, State: "failed", Reason: reason},
 			store.Snapshot{Request: cmapi.CertificateRequest{ObjectMeta: metav1.ObjectMeta{UID: cr.UID, Name: cr.Name, Namespace: cr.Namespace}}, IssuerUID: string(i.GetUID())}); err != nil {
 			return ctrl.Result{}, err
 		}

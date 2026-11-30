@@ -98,6 +98,7 @@ func TestScopeDenialAndUnavailableAudit(t *testing.T) {
 		if c.Matches(copy) {
 			t.Fatal("matched unmanaged issuer")
 		}
+
 	}
 	cr.Status.Conditions = []cmapi.CertificateRequestCondition{{Type: cmapi.CertificateRequestConditionApproved, Status: cmmeta.ConditionTrue}, {Type: cmapi.CertificateRequestConditionDenied, Status: cmmeta.ConditionTrue}}
 	if controller.Approved(cr) {
@@ -120,5 +121,25 @@ func TestScopeDenialAndUnavailableAudit(t *testing.T) {
 	var wait signer.PendingError
 	if !errors.As(err, &wait) {
 		t.Fatalf("audit outage must remain Pending: %v", err)
+	}
+}
+
+func TestRejectedRequestRetainsDNSNames(t *testing.T) {
+	ctx := context.Background()
+	cr, _ := testutil.Request(t, "rejected-dns")
+	c, issuer := setup(t, cr)
+	issuer.Spec.DNSNames = []string{"*.Bad.example"}
+	if err := c.Client.Update(ctx, issuer); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.Reconcile(ctx, ctrl.Request{NamespacedName: types.NamespacedName{Namespace: cr.Namespace, Name: cr.Name}}); err != nil {
+		t.Fatal(err)
+	}
+	request, err := c.Store.Get(ctx, string(cr.UID))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if request.State != "failed" || len(request.DNSNames) != 1 || request.DNSNames[0] != "app.example.com" {
+		t.Fatalf("rejected request: %+v", request)
 	}
 }

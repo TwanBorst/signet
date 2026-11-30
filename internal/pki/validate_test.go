@@ -66,6 +66,44 @@ func TestDomainPolicyAndWeakKeys(t *testing.T) {
 	}
 }
 
+func TestDNSAllowlist(t *testing.T) {
+	cr, key := testutil.Request(t, "allowlist")
+	for _, test := range []struct {
+		name, dns, commonName string
+		allowlist             []string
+		valid                 bool
+	}{
+		{"wildcard subdomain", "sub.example.com", "", []string{"*.example.com"}, true},
+		{"wildcard deep subdomain", "sub.sub.example.com", "", []string{"*.example.com"}, true},
+		{"wildcard requested", "*.example.com", "", []string{"*.example.com"}, true},
+		{"wildcard nested request", "*.sub.example.com", "", []string{"*.example.com"}, true},
+		{"wildcard excludes apex", "example.com", "", []string{"*.example.com"}, false},
+		{"wildcard excludes suffix collision", "badexample.com", "", []string{"*.example.com"}, false},
+		{"wildcard excludes other domains", "sub.other.com", "", []string{"*.example.com"}, false},
+		{"common name excluded", "sub.example.com", "example.com", []string{"*.example.com"}, false},
+		{"suffix includes apex", "example.com", "", []string{"example.com"}, true},
+		{"alternatives", "sub.other.com", "", []string{"*.example.com", "other.com"}, true},
+		{"no allowlist", "Mixed_CASE.example.com", "Not a DNS name", nil, true},
+		{"empty allowlist", "Mixed_CASE.example.com", "", []string{}, true},
+		{"restricted invalid name", "Mixed_CASE.example.com", "", []string{"example.com"}, false},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			der, err := x509.CreateCertificateRequest(rand.Reader, &x509.CertificateRequest{
+				Subject: pkix.Name{CommonName: test.commonName}, DNSNames: []string{test.dns},
+			}, key)
+			if err != nil {
+				t.Fatal(err)
+			}
+			request := cr.DeepCopy()
+			request.Spec.Request = pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE REQUEST", Bytes: der})
+			_, err = pki.Template(request, api.IssuerSpec{DNSNames: test.allowlist})
+			if (err == nil) != test.valid {
+				t.Fatalf("valid=%v err=%v", test.valid, err)
+			}
+		})
+	}
+}
+
 func TestCertificateValidation(t *testing.T) {
 	cr, _ := testutil.Request(t, "valid")
 	cert, ca := testutil.Bundle(t, cr)
@@ -121,9 +159,24 @@ func TestCSRValidation(t *testing.T) {
 	if _, err := pki.Template(bad, api.IssuerSpec{}); err == nil {
 		t.Fatal("accepted private key as CSR")
 	}
-	for _, domain := range []string{"*.example.com", "Example.com", "bad..com", "-bad.com"} {
+	for _, domain := range []string{"*.*.example.com", "foo.*.example.com", "*", "Example.com", "bad..com", "-bad.com"} {
 		if err := pki.ValidatePolicy(api.IssuerSpec{DNSNames: []string{domain}}); err == nil {
 			t.Fatalf("accepted domain %q", domain)
 		}
+	}
+}
+
+func TestRequestDNSNamesOnValidationFailure(t *testing.T) {
+	cr, _ := testutil.Request(t, "invalid-policy")
+	if _, err := pki.Template(cr, api.IssuerSpec{DNSNames: []string{"*.Bad.example"}}); err == nil {
+		t.Fatal("accepted invalid policy")
+	}
+	names, err := pki.RequestDNSNames(cr)
+	if err != nil || len(names) != 1 || names[0] != "app.example.com" {
+		t.Fatalf("names=%v err=%v", names, err)
+	}
+	cr.Spec.Request = []byte("invalid")
+	if _, err := pki.RequestDNSNames(cr); err == nil {
+		t.Fatal("accepted malformed CSR")
 	}
 }
