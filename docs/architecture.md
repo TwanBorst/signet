@@ -20,10 +20,10 @@ Manual signing remains pending until an operator completes it. In
 [issuer-lib v0.12.1 `request_controller.go`](https://github.com/cert-manager/issuer-lib/blob/v0.12.1/controllers/request_controller.go),
 the `isPending` branch precedes `pastMaxRetryDuration`: `PendingError` sets
 Pending status and requeues without becoming terminal when that duration
-expires. Signet returns Pending for database outages in `Sign`. Audit failures
-in `IgnoreCertificateRequest` return a reconciliation error and retry with
-backoff before reaching `Sign`, not a finite-duration signing error. Audited
-actions remain blocked until persistence recovers.
+expires. Signet returns Pending for database outages in `Sign`. The
+`IgnoreCertificateRequest` check requires the durable request to exist but
+does not audit routine status reconciliation. Approval and issuance actions
+remain blocked if their audit records cannot be persisted.
 
 Controller leader election is off. Multiple replicas can serve the API and
 run controllers concurrently, using SQL row locks and idempotency rather than
