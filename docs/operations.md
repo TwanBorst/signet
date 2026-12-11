@@ -158,6 +158,15 @@ older controllers can still reject the certificate during delivery and mark
 the request failed. Likewise, finish delivery before rolling back to an older
 version.
 
+Changes to an issuer's identity, DNS allowlist or CA bundle after approval do
+not invalidate pending requests. Signet records an issuance warning and
+validates the certificate against the original issuer policy, not the changed
+policy. Reordering the DNS allowlist alone does not produce a warning.
+Changes to the CertificateRequest specification still prevent delivery.
+Complete the upgrade on every replica before delivering requests whose issuer
+has changed: older replicas can still mark them failed. Already failed requests
+are not automatically retried.
+
 Operator denial or cancellation of an already Approved CertificateRequest is
 stored as `denied` or `cancelled` in Signet. The controller reports
 `Ready=False` with reason `Failed` through issuer-lib `PermanentError`, not
