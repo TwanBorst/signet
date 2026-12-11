@@ -2,6 +2,7 @@ package pki
 
 import (
 	"bytes"
+	"crypto"
 	"crypto/ecdsa"
 	"crypto/ed25519"
 	"crypto/rsa"
@@ -251,8 +252,8 @@ func Validate(cr *cmapi.CertificateRequest, policy api.IssuerSpec, certPEM, chai
 			}
 		}
 	}
-	pub, err := x509.MarshalPKIXPublicKey(want.PublicKey)
-	if err != nil || !bytes.Equal(pub, leaf.RawSubjectPublicKeyInfo) {
+	pub, ok := want.PublicKey.(interface{ Equal(crypto.PublicKey) bool })
+	if !ok || !pub.Equal(leaf.PublicKey) {
 		return false, errors.New("certificate public key does not match CSR")
 	}
 	subject, err := asn1.Marshal(want.Subject.ToRDNSequence())
@@ -265,7 +266,7 @@ func Validate(cr *cmapi.CertificateRequest, policy api.IssuerSpec, certPEM, chai
 	if leaf.KeyUsage != want.KeyUsage || !equalUsages(leaf.ExtKeyUsage, want.ExtKeyUsage) || len(leaf.UnknownExtKeyUsage) != 0 {
 		return false, errors.New("certificate usages do not match requested usages")
 	}
-	if leaf.IsCA != want.IsCA || !leaf.BasicConstraintsValid || len(leaf.UnhandledCriticalExtensions) != 0 {
+	if leaf.IsCA != want.IsCA || (want.IsCA && !leaf.BasicConstraintsValid) || len(leaf.UnhandledCriticalExtensions) != 0 {
 		return false, errors.New("invalid certificate constraints or unsupported critical extensions")
 	}
 	if want.IsCA && (leaf.MaxPathLen != want.MaxPathLen || leaf.MaxPathLenZero != want.MaxPathLenZero) {

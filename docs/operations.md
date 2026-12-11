@@ -129,6 +129,19 @@ the rejected field. The corrected chart does not create or grant an SCC.
 
 ## Recovery, deletion and renewal
 
+### Certificate public-key mismatches
+
+The first certificate in an uploaded PEM bundle must be the leaf certificate
+issued from the CSR downloaded for that request. Signet compares the parsed
+public keys, not their original ASN.1 encodings. A public-key mismatch is
+reported before subject, SAN or usage mismatches; fixing one error can reveal
+another. Compare the exact downloaded CSR and uploaded leaf certificate, and
+check for swapped files or a CSR from an earlier renewal.
+
+For non-CA requests, the signed leaf certificate may omit the Basic
+Constraints extension. CA requests must still include valid CA constraints;
+unsupported critical extensions and CA-status mismatches remain rejected.
+
 Operator denial or cancellation of an already Approved CertificateRequest is
 stored as `denied` or `cancelled` in Signet. The controller reports
 `Ready=False` with reason `Failed` through issuer-lib `PermanentError`, not
