@@ -135,20 +135,36 @@ func TestCertificateValidation(t *testing.T) {
 	}
 	other, _ := testutil.Request(t, "wrong-key")
 	other.Spec.Usages = []cmapi.KeyUsage{cmapi.UsageClientAuth}
-	if _, err := pki.Validate(other, api.IssuerSpec{}, cert, ca, time.Now()); err == nil || err.Error() != "certificate public key does not match CSR" {
+	if _, err := pki.Validate(other, api.IssuerSpec{}, cert, ca, time.Now()); err == nil || !strings.Contains(err.Error(), "certificate public key does not match CSR") {
 		t.Fatalf("expected key mismatch before usage mismatch, got %v", err)
 	}
 	mismatch := cr.DeepCopy()
 	mismatch.Spec.Usages = []cmapi.KeyUsage{cmapi.UsageClientAuth}
-	if _, err := pki.Validate(mismatch, api.IssuerSpec{}, cert, ca, time.Now()); err == nil {
-		t.Fatal("accepted different usages")
+	if _, err := pki.Validate(mismatch, api.IssuerSpec{}, cert, ca, time.Now()); err == nil ||
+		!strings.Contains(err.Error(), `expected key usages "", extended key usages "client auth"`) ||
+		!strings.Contains(err.Error(), `certificate key usages "digital signature, key encipherment", extended key usages "server auth"`) {
+		t.Fatalf("missing usage details: %v", err)
+	}
+	mismatch.Spec.Usages = nil
+	if _, err := pki.Validate(mismatch, api.IssuerSpec{}, cert, ca, time.Now()); err == nil ||
+		!strings.Contains(err.Error(), `expected key usages "digital signature, key encipherment", extended key usages ""`) {
+		t.Fatalf("missing default usage details: %v", err)
+	}
+	if _, err := pki.Validate(cr, api.IssuerSpec{}, cert, ca, time.Now().Add(2*time.Hour)); err == nil ||
+		!strings.Contains(err.Error(), "certificate 1 is not currently valid: not before") ||
+		!strings.Contains(err.Error(), "not after") {
+		t.Fatalf("missing validity details: %v", err)
+	}
+	if _, err := pki.Validate(cr, api.IssuerSpec{}, cert, "not a certificate", time.Now()); err == nil ||
+		!strings.Contains(err.Error(), "certificate chain:") {
+		t.Fatalf("missing chain input context: %v", err)
 	}
 	_, otherCA := testutil.Bundle(t, other)
 	if _, err := pki.Validate(cr, api.IssuerSpec{CABundle: otherCA}, cert, ca, time.Now()); err == nil {
 		t.Fatal("accepted untrusted CA")
 	}
-	if _, err := pki.Validate(cr, api.IssuerSpec{}, cert, otherCA, time.Now()); err == nil {
-		t.Fatal("accepted broken chain")
+	if _, err := pki.Validate(cr, api.IssuerSpec{}, cert, otherCA, time.Now()); err == nil || !strings.Contains(err.Error(), "certificate 2 is not a valid issuer for certificate 1") {
+		t.Fatalf("missing chain details: %v", err)
 	}
 }
 
@@ -159,13 +175,16 @@ func TestCertificateBasicConstraints(t *testing.T) {
 		certificateCA     bool
 		basicConstraints  bool
 		unhandledCritical bool
+		unknownUsage      bool
 		valid             bool
+		errorContains     string
 	}{
 		{name: "leaf without basic constraints", valid: true},
 		{name: "leaf with basic constraints", basicConstraints: true, valid: true},
-		{name: "unexpected CA", certificateCA: true, basicConstraints: true},
-		{name: "CA request without basic constraints", requestCA: true},
-		{name: "unsupported critical extension", unhandledCritical: true},
+		{name: "unexpected CA", certificateCA: true, basicConstraints: true, errorContains: "expected CA:false, certificate CA:true"},
+		{name: "CA request without basic constraints", requestCA: true, errorContains: "CA certificate must have valid Basic Constraints"},
+		{name: "unsupported critical extension", unhandledCritical: true, errorContains: "1.2.3.4"},
+		{name: "unknown extended usage", unknownUsage: true, errorContains: "1.2.3.4"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			cr, key := testutil.Request(t, "constraints")
@@ -196,6 +215,15 @@ func TestCertificateBasicConstraints(t *testing.T) {
 					Id: asn1.ObjectIdentifier{1, 2, 3, 4}, Critical: true, Value: asn1.NullBytes,
 				})
 			}
+			if test.unknownUsage {
+				usages, err := asn1.Marshal([]asn1.ObjectIdentifier{{1, 3, 6, 1, 5, 5, 7, 3, 1}, {1, 2, 3, 4}})
+				if err != nil {
+					t.Fatal(err)
+				}
+				template.ExtraExtensions = append(template.ExtraExtensions, pkix.Extension{
+					Id: asn1.ObjectIdentifier{2, 5, 29, 37}, Value: usages,
+				})
+			}
 			der, err := x509.CreateCertificate(rand.Reader, template, parent, template.PublicKey, key)
 			if err != nil {
 				t.Fatal(err)
@@ -207,10 +235,28 @@ func TestCertificateBasicConstraints(t *testing.T) {
 				if err != nil || !trusted {
 					t.Fatalf("expected trusted certificate, trusted=%v err=%v", trusted, err)
 				}
-			} else if err == nil || err.Error() != "invalid certificate constraints or unsupported critical extensions" {
+			} else if err == nil || !strings.Contains(err.Error(), test.errorContains) {
 				t.Fatalf("expected constraints error, got %v", err)
 			}
 		})
+	}
+}
+
+func TestCertificateSANDiagnostic(t *testing.T) {
+	cr, key := testutil.Request(t, "san-diagnostic")
+	changed := cr.DeepCopy()
+	der, err := x509.CreateCertificateRequest(rand.Reader, &x509.CertificateRequest{
+		Subject: pkix.Name{CommonName: "app.example.com"}, DNSNames: []string{"other.example.com"},
+	}, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	changed.Spec.Request = pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE REQUEST", Bytes: der})
+	cert, ca := testutil.Bundle(t, changed)
+	_, err = pki.Validate(cr, api.IssuerSpec{}, cert, ca, time.Now())
+	if err == nil || !strings.Contains(err.Error(), `requested "dns:app.example.com"`) ||
+		!strings.Contains(err.Error(), `certificate "dns:other.example.com"`) {
+		t.Fatalf("missing SAN details: %v", err)
 	}
 }
 
