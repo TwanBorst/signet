@@ -16,7 +16,9 @@ import (
 	"time"
 
 	api "github.com/TwanBorst/signet/api/v1alpha1"
+	cmutil "github.com/cert-manager/cert-manager/pkg/api/util"
 	cmapi "github.com/cert-manager/cert-manager/pkg/apis/certmanager/v1"
+	cmpki "github.com/cert-manager/cert-manager/pkg/util/pki"
 	"github.com/cert-manager/issuer-lib/controllers/signer"
 )
 
@@ -51,10 +53,10 @@ func Certificates(data []byte) ([]*x509.Certificate, error) {
 		return nil, err
 	}
 	var certs []*x509.Certificate
-	for _, der := range b {
+	for i, der := range b {
 		c, err := x509.ParseCertificate(der)
 		if err != nil {
-			return nil, errors.New("malformed X.509 certificate")
+			return nil, fmt.Errorf("certificate %d is malformed: %s", i+1, diagnostic(err.Error()))
 		}
 		certs = append(certs, c)
 	}
@@ -82,7 +84,7 @@ func validateSAN(value []byte) error {
 	}
 	for _, n := range names {
 		if n.Class != asn1.ClassContextSpecific || n.IsCompound || (n.Tag != 1 && n.Tag != 2 && n.Tag != 6 && n.Tag != 7) {
-			return errors.New("unsupported SAN type")
+			return fmt.Errorf("unsupported SAN type (class %d, tag %d, constructed %t)", n.Class, n.Tag, n.IsCompound)
 		}
 	}
 	return nil
@@ -225,67 +227,115 @@ func sanSet(c *x509.Certificate) []string {
 	return values
 }
 
+// Diagnostics are also persisted in audit records; bound untrusted certificate data.
+func diagnostic(value string) string {
+	const limit = 512
+	if len(value) > limit {
+		value = value[:limit] + "..."
+	}
+	return fmt.Sprintf("%q", value)
+}
+
+func usages(c *x509.Certificate) string {
+	var key []string
+	for _, name := range cmutil.KeyUsageStrings(c.KeyUsage) {
+		key = append(key, string(name))
+	}
+	extended := make([]string, 0, len(c.ExtKeyUsage)+len(c.UnknownExtKeyUsage))
+	for _, usage := range c.ExtKeyUsage {
+		name := cmutil.ExtKeyUsageStrings([]x509.ExtKeyUsage{usage})[0]
+		if name == "unknown" {
+			if oid, ok := cmpki.OIDFromExtKeyUsage(usage); ok {
+				extended = append(extended, oid.String())
+			} else {
+				extended = append(extended, fmt.Sprintf("unknown usage %d", usage))
+			}
+		} else {
+			extended = append(extended, string(name))
+		}
+	}
+	for _, oid := range c.UnknownExtKeyUsage {
+		extended = append(extended, oid.String())
+	}
+	slices.Sort(extended)
+	return fmt.Sprintf("key usages %s, extended key usages %s", diagnostic(strings.Join(key, ", ")), diagnostic(strings.Join(extended, ", ")))
+}
+
 func Validate(cr *cmapi.CertificateRequest, policy api.IssuerSpec, certPEM, chainPEM string, now time.Time) (bool, error) {
 	want, err := Template(cr, policy)
 	if err != nil {
-		return false, err
+		return false, fmt.Errorf("request or issuer policy: %w", err)
 	}
 	certs, err := Certificates([]byte(certPEM))
 	if err != nil {
-		return false, err
+		return false, fmt.Errorf("signed certificate: %w", err)
 	}
 	if chainPEM != "" {
 		chain, err := Certificates([]byte(chainPEM))
 		if err != nil {
-			return false, err
+			return false, fmt.Errorf("certificate chain: %w", err)
 		}
 		certs = append(certs, chain...)
 	}
 	if len(certs) > 16 {
-		return false, errors.New("certificate chain is too long")
+		return false, fmt.Errorf("certificate chain contains %d certificates; maximum is 16", len(certs))
 	}
 	leaf := certs[0]
 	for _, ext := range leaf.Extensions {
 		if ext.Id.Equal(asn1.ObjectIdentifier{2, 5, 29, 17}) {
 			if err := validateSAN(ext.Value); err != nil {
-				return false, err
+				return false, fmt.Errorf("signed certificate: %w", err)
 			}
 		}
 	}
 	pub, ok := want.PublicKey.(interface{ Equal(crypto.PublicKey) bool })
 	if !ok || !pub.Equal(leaf.PublicKey) {
-		return false, errors.New("certificate public key does not match CSR")
+		return false, errors.New("certificate public key does not match CSR; check that the first certificate is the leaf signed for this exact request")
 	}
 	subject, err := asn1.Marshal(want.Subject.ToRDNSequence())
 	if err != nil || !bytes.Equal(subject, leaf.RawSubject) {
-		return false, errors.New("certificate subject does not match CSR")
+		return false, fmt.Errorf("certificate subject does not match CSR (encoded subjects must match); requested %s; certificate %s",
+			diagnostic(want.Subject.String()), diagnostic(leaf.Subject.String()))
 	}
 	if !slices.Equal(sanSet(want), sanSet(leaf)) {
-		return false, errors.New("certificate SANs do not exactly match CSR")
+		return false, fmt.Errorf("certificate SANs do not exactly match CSR; requested %s; certificate %s",
+			diagnostic(strings.Join(sanSet(want), ", ")), diagnostic(strings.Join(sanSet(leaf), ", ")))
 	}
 	if leaf.KeyUsage != want.KeyUsage || !equalUsages(leaf.ExtKeyUsage, want.ExtKeyUsage) || len(leaf.UnknownExtKeyUsage) != 0 {
-		return false, errors.New("certificate usages do not match requested usages")
+		return false, fmt.Errorf("certificate usages do not match requested usages; expected %s; certificate %s", usages(want), usages(leaf))
 	}
-	if leaf.IsCA != want.IsCA || (want.IsCA && !leaf.BasicConstraintsValid) || len(leaf.UnhandledCriticalExtensions) != 0 {
-		return false, errors.New("invalid certificate constraints or unsupported critical extensions")
+	if want.IsCA && !leaf.BasicConstraintsValid {
+		return false, errors.New("CA certificate must have valid Basic Constraints")
+	}
+	if leaf.IsCA != want.IsCA {
+		return false, fmt.Errorf("certificate CA status does not match request: expected CA:%t, certificate CA:%t (basic constraints present: %t)", want.IsCA, leaf.IsCA, leaf.BasicConstraintsValid)
+	}
+	if len(leaf.UnhandledCriticalExtensions) != 0 {
+		return false, fmt.Errorf("certificate has unsupported critical extensions: %s", diagnostic(fmt.Sprint(leaf.UnhandledCriticalExtensions)))
 	}
 	if want.IsCA && (leaf.MaxPathLen != want.MaxPathLen || leaf.MaxPathLenZero != want.MaxPathLenZero) {
-		return false, errors.New("CA path length does not match request")
+		return false, fmt.Errorf("CA path length does not match request: expected %d (explicit zero: %t), certificate %d (explicit zero: %t)", want.MaxPathLen, want.MaxPathLenZero, leaf.MaxPathLen, leaf.MaxPathLenZero)
 	}
 	details, _ := signer.CertificateRequestObjectFromCertificateRequest(cr).GetCertificateDetails()
 	if leaf.NotAfter.Sub(leaf.NotBefore) > details.Duration+5*time.Minute {
-		return false, errors.New("certificate validity exceeds requested duration")
+		return false, fmt.Errorf("certificate validity %s exceeds requested duration %s (plus 5 minute tolerance)", leaf.NotAfter.Sub(leaf.NotBefore), details.Duration)
 	}
 	for i, c := range certs {
-		if now.Before(c.NotBefore) || !now.Before(c.NotAfter) || !c.NotAfter.After(c.NotBefore) {
-			return false, errors.New("certificate is not currently valid")
+		if !c.NotAfter.After(c.NotBefore) {
+			return false, fmt.Errorf("certificate %d has an invalid validity interval: not before %s, not after %s", i+1, c.NotBefore.UTC().Format(time.RFC3339), c.NotAfter.UTC().Format(time.RFC3339))
 		}
-		if !safeKey(c.PublicKey) || c.SignatureAlgorithm == x509.MD5WithRSA || c.SignatureAlgorithm == x509.SHA1WithRSA || c.SignatureAlgorithm == x509.ECDSAWithSHA1 {
-			return false, errors.New("unsafe certificate key or signature algorithm")
+		if now.Before(c.NotBefore) || !now.Before(c.NotAfter) {
+			return false, fmt.Errorf("certificate %d is not currently valid: not before %s, not after %s, current time %s", i+1, c.NotBefore.UTC().Format(time.RFC3339), c.NotAfter.UTC().Format(time.RFC3339), now.UTC().Format(time.RFC3339))
+		}
+		if !safeKey(c.PublicKey) {
+			return false, fmt.Errorf("certificate %d has an unsupported or weak public key", i+1)
+		}
+		if c.SignatureAlgorithm == x509.MD5WithRSA || c.SignatureAlgorithm == x509.SHA1WithRSA || c.SignatureAlgorithm == x509.ECDSAWithSHA1 {
+			return false, fmt.Errorf("certificate %d uses unsafe signature algorithm %s", i+1, c.SignatureAlgorithm)
 		}
 		if i > 0 {
 			if err := certs[i-1].CheckSignatureFrom(c); err != nil {
-				return false, errors.New("chain is not ordered or signatures are invalid")
+				return false, fmt.Errorf("certificate %d is not a valid issuer for certificate %d; check chain order and signatures: %s", i+1, i, diagnostic(err.Error()))
 			}
 		}
 	}
@@ -307,7 +357,7 @@ func Validate(cr *cmapi.CertificateRequest, policy api.IssuerSpec, certPEM, chai
 		intermediates.AddCert(c)
 	}
 	if _, err := leaf.Verify(x509.VerifyOptions{Roots: roots, Intermediates: intermediates, CurrentTime: now, KeyUsages: []x509.ExtKeyUsage{x509.ExtKeyUsageAny}}); err != nil {
-		return false, errors.New("certificate chain or configured trust verification failed")
+		return false, fmt.Errorf("certificate chain or configured trust verification failed: %s", diagnostic(err.Error()))
 	}
 	return verified, nil
 }

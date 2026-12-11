@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	api "github.com/TwanBorst/signet/api/v1alpha1"
@@ -135,6 +136,12 @@ func TestAPIWorkflowAuditAndCSRF(t *testing.T) {
 		t.Fatalf("reason %d", w.Code)
 	}
 	cert, ca := testutil.Bundle(t, cr)
+	other, _ := testutil.Request(t, "other")
+	otherCert, _ := testutil.Bundle(t, other)
+	if w := send("POST", "/api/requests/api/upload", map[string]any{"version": 1, "certificate": otherCert}, "https://signet.example.org", "operator@example.com"); w.Code != 400 ||
+		!strings.Contains(w.Body.String(), "check that the first certificate is the leaf") {
+		t.Fatalf("upload diagnostic %d %s", w.Code, w.Body)
+	}
 	if w := send("POST", "/api/requests/api/upload", map[string]any{"version": 1, "certificate": cert, "chain": ca}, "https://signet.example.org", "operator@example.com"); w.Code != 200 {
 		t.Fatalf("upload %d %s", w.Code, w.Body)
 	}
@@ -146,6 +153,7 @@ func TestAPIWorkflowAuditAndCSRF(t *testing.T) {
 		t.Fatal(err)
 	}
 	access, failed := 0, 0
+	diagnosticAudited := false
 	for _, a := range audits {
 		if a.Action == "csr.access" {
 			access++
@@ -153,9 +161,15 @@ func TestAPIWorkflowAuditAndCSRF(t *testing.T) {
 		if a.Outcome == "failure" {
 			failed++
 		}
+		if a.Action == "upload" && strings.Contains(a.Detail, "check that the first certificate is the leaf") {
+			diagnosticAudited = true
+		}
 	}
 	if access < 3 || failed < 2 {
 		t.Fatalf("audit accesses=%d failures=%d", access, failed)
+	}
+	if !diagnosticAudited {
+		t.Fatal("upload diagnostic was not retained in audit history")
 	}
 	if _, err := s.Pool.Exec(context.Background(), "ALTER TABLE audit RENAME TO audit_unavailable"); err != nil {
 		t.Fatal(err)

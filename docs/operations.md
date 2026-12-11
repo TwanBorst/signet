@@ -142,6 +142,13 @@ For non-CA requests, the signed leaf certificate may omit the Basic
 Constraints extension. CA requests must still include valid CA constraints;
 unsupported critical extensions and CA-status mismatches remain rejected.
 
+Upload errors identify the first failed validation check. Usage errors show
+the expected and received key and extended key usages, including unknown
+extended usage OIDs. Constraint errors identify CA mismatches or unsupported
+critical extension OIDs, while chain and validity errors identify the
+certificate position (starting with the leaf as 1). Correcting one failure
+may reveal another. Error details are retained in the request's audit history.
+
 Operator denial or cancellation of an already Approved CertificateRequest is
 stored as `denied` or `cancelled` in Signet. The controller reports
 `Ready=False` with reason `Failed` through issuer-lib `PermanentError`, not
