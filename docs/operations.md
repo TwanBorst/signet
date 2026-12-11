@@ -149,6 +149,15 @@ critical extension OIDs, while chain and validity errors identify the
 certificate position (starting with the leaf as 1). Correcting one failure
 may reveal another. Error details are retained in the request's audit history.
 
+If the signed certificate's validity exceeds the requested duration by more
+than five minutes, Signet accepts it but displays a warning with both
+durations and records that warning in the upload audit event. This does not
+change the certificate's expiration or bypass other validation checks.
+Before uploading such certificates, complete the upgrade on every replica:
+older controllers can still reject the certificate during delivery and mark
+the request failed. Likewise, finish delivery before rolling back to an older
+version.
+
 Operator denial or cancellation of an already Approved CertificateRequest is
 stored as `denied` or `cancelled` in Signet. The controller reports
 `Ready=False` with reason `Failed` through issuer-lib `PermanentError`, not

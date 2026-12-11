@@ -286,6 +286,28 @@ describe('versioned operator mutations', () => {
     await waitFor(() => expect(fetchMock.mock.calls.filter(([url]) => String(url).endsWith('/audit'))).toHaveLength(2));
   });
 
+  it('displays and retains a non-blocking certificate validity warning', async () => {
+    const warning = 'Certificate validity 1h0m0s exceeds the requested duration 30m0s (plus 5 minute tolerance).';
+    const uploaded = { ...request, state: 'uploaded', certificate: pem, warnings: [warning], version: 8 };
+    let completed = false;
+    mockApi((url, init) => {
+      if (url.endsWith('/upload') && init?.method === 'POST') {
+        completed = true;
+        return json(uploaded);
+      }
+      if (url === '/api/requests/request-1' && completed) return json(uploaded);
+      return undefined;
+    });
+    const user = await openRequest();
+    await user.type(screen.getByRole('textbox', { name: 'Signed certificate PEM (required)' }), pem);
+    await user.click(screen.getByRole('button', { name: 'Upload certificate' }));
+    expect(await screen.findByText(warning)).toBeVisible();
+    expect(screen.getByText('Certificate validation warning').parentElement).toHaveAttribute('role', 'status');
+    expect(screen.getByText('Certificate uploaded. Check the request status for issuance.')).toBeVisible();
+    await user.click(screen.getByRole('button', { name: 'Refresh request' }));
+    expect(await screen.findByText(warning)).toBeVisible();
+  });
+
   it('rejects private keys, malformed PEM, and invalid chains before sending', async () => {
     const fetchMock = mockApi();
     const user = await openRequest();

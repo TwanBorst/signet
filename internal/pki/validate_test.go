@@ -19,6 +19,7 @@ import (
 	"github.com/TwanBorst/signet/internal/pki"
 	"github.com/TwanBorst/signet/internal/testutil"
 	cmapi "github.com/cert-manager/cert-manager/pkg/apis/certmanager/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
 
 func TestDomainPolicyAndWeakKeys(t *testing.T) {
@@ -127,9 +128,9 @@ func TestCertificateValidation(t *testing.T) {
 		{"wrong domain", api.IssuerSpec{DNSNames: []string{"elsewhere.com"}}, cert, ca, time.Now(), false, false},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			trust, err := pki.Validate(cr, test.policy, test.cert, test.chain, test.now)
-			if (err == nil) != test.valid || trust != test.trust {
-				t.Fatalf("trust=%v err=%v", trust, err)
+			result, err := pki.Validate(cr, test.policy, test.cert, test.chain, test.now)
+			if (err == nil) != test.valid || result.TrustVerified != test.trust {
+				t.Fatalf("result=%+v err=%v", result, err)
 			}
 		})
 	}
@@ -230,15 +231,53 @@ func TestCertificateBasicConstraints(t *testing.T) {
 			}
 			cert := string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}))
 			ca := string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: parentDER}))
-			trusted, err := pki.Validate(cr, api.IssuerSpec{CABundle: ca}, cert, ca, now)
+			result, err := pki.Validate(cr, api.IssuerSpec{CABundle: ca}, cert, ca, now)
 			if test.valid {
-				if err != nil || !trusted {
-					t.Fatalf("expected trusted certificate, trusted=%v err=%v", trusted, err)
+				if err != nil || !result.TrustVerified {
+					t.Fatalf("expected trusted certificate, result=%+v err=%v", result, err)
 				}
 			} else if err == nil || !strings.Contains(err.Error(), test.errorContains) {
 				t.Fatalf("expected constraints error, got %v", err)
 			}
 		})
+	}
+}
+
+func TestCertificateValidityWarning(t *testing.T) {
+	cr, _ := testutil.Request(t, "validity-warning")
+	cert, ca := testutil.Bundle(t, cr)
+	for _, test := range []struct {
+		name        string
+		duration    time.Duration
+		chain       string
+		wantWarning bool
+	}{
+		{"within requested duration", time.Hour, ca, false},
+		{"at tolerance boundary", 55 * time.Minute, ca, false},
+		{"beyond tolerance", 55*time.Minute - time.Second, ca, true},
+		{"warning without chain", 30 * time.Minute, "", true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			request := cr.DeepCopy()
+			request.Spec.Duration = &metav1.Duration{Duration: test.duration}
+			result, err := pki.Validate(request, api.IssuerSpec{}, cert, test.chain, time.Now())
+			if err != nil {
+				t.Fatal(err)
+			}
+			if (len(result.Warnings) != 0) != test.wantWarning {
+				t.Fatalf("warnings=%v", result.Warnings)
+			}
+			if test.wantWarning && (len(result.Warnings) != 1 ||
+				!strings.Contains(result.Warnings[0], "1h0m0s") ||
+				!strings.Contains(result.Warnings[0], test.duration.String())) {
+				t.Fatalf("missing validity details: %v", result.Warnings)
+			}
+		})
+	}
+	cr.Spec.Duration = &metav1.Duration{Duration: 30 * time.Minute}
+	if _, err := pki.Validate(cr, api.IssuerSpec{}, cert, ca, time.Now().Add(2*time.Hour)); err == nil ||
+		!strings.Contains(err.Error(), "not currently valid") {
+		t.Fatalf("expired certificate must still be rejected: %v", err)
 	}
 }
 

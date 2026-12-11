@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"regexp"
+	"strings"
 	"time"
 
 	api "github.com/TwanBorst/signet/api/v1alpha1"
@@ -38,6 +39,7 @@ type Request struct {
 	Certificate   string           `json:"certificate,omitempty"`
 	Chain         string           `json:"chain,omitempty"`
 	TrustVerified bool             `json:"trustVerified"`
+	Warnings      []string         `json:"warnings,omitempty"`
 	Reason        string           `json:"reason,omitempty"`
 	Version       int64            `json:"version"`
 }
@@ -363,7 +365,11 @@ func (s *Store) Mutate(ctx context.Context, uid, actor, action string, version i
 	if _, err = tx.Exec(ctx, "UPDATE requests SET state=$2,version=$3,data=$4,updated_at=now() WHERE uid=$1", uid, r.State, r.Version, data); err != nil {
 		return old, err
 	}
-	if err = audit(ctx, tx, uid, actor, action, "success", r.Reason); err != nil {
+	detail := r.Reason
+	if action == "upload" && len(r.Warnings) != 0 {
+		detail = strings.Join(r.Warnings, " ")
+	}
+	if err = audit(ctx, tx, uid, actor, action, "success", detail); err != nil {
 		return old, err
 	}
 	if err = tx.Commit(ctx); err != nil {
