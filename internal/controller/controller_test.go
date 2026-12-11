@@ -32,6 +32,7 @@ func setup(t *testing.T, cr *cmapi.CertificateRequest) (*controller.Controller, 
 func TestApprovalManualIssuanceRestartDeletion(t *testing.T) {
 	ctx := context.Background()
 	cr, _ := testutil.Request(t, "manual")
+	cr.Spec.Duration = &metav1.Duration{Duration: 30 * time.Minute}
 	c, i := setup(t, cr)
 	key := types.NamespacedName{Namespace: cr.Namespace, Name: cr.Name}
 	if _, err := c.Reconcile(ctx, ctrl.Request{NamespacedName: key}); err != nil {

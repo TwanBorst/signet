@@ -236,13 +236,14 @@ func (s *Server) route(w http.ResponseWriter, r *http.Request, actor string) {
 			return err
 		}
 		if action == "upload" {
-			verified, err := pki.Validate(&snap.Request, snap.Policy, input.Certificate, input.Chain, time.Now())
+			validation, err := pki.Validate(&snap.Request, snap.Policy, input.Certificate, input.Chain, time.Now())
 			if err != nil {
 				return store.Reject(400, err.Error())
 			}
 			req.Certificate = input.Certificate
 			req.Chain = input.Chain
-			req.TrustVerified = verified
+			req.TrustVerified = validation.TrustVerified
+			req.Warnings = validation.Warnings
 			req.State = "uploaded"
 		} else {
 			reason := strings.TrimSpace(input.Reason)

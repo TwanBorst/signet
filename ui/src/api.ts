@@ -21,6 +21,7 @@ export interface CertificateRequest {
   certificate?: string;
   chain?: string;
   trustVerified: boolean;
+  warnings?: string[];
   reason?: string;
   version: number;
 }

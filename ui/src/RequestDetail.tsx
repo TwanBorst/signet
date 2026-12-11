@@ -153,6 +153,10 @@ export function RequestDetail({ uid, actorAvailable, onBack, onChanged }: Props)
         {downloadError && <ErrorNotice message={downloadError} />}
         {notice && <p role="status" className="notice success">{notice}</p>}
         {!actorAvailable && <p className="notice warning">Request actions are unavailable until your signed-in identity is loaded.</p>}
+        {!!request.warnings?.length && <div className="notice warning" role="status">
+          <strong>Certificate validation warning</strong>
+          {request.warnings.map((warning, index) => <p key={index}>{warning}</p>)}
+        </div>}
         <RequestActions request={request} disabled={!actorAvailable || downloading} onChanged={changed} onError={conflict}
           onBusyChange={setMutating} />
       </section>
