@@ -1,11 +1,14 @@
 package pki_test
 
 import (
+	"bytes"
 	"crypto/rand"
 	"crypto/rsa"
 	"crypto/x509"
 	"crypto/x509/pkix"
+	"encoding/asn1"
 	"encoding/pem"
+	"math/big"
 	"net"
 	"net/url"
 	"strings"
@@ -131,8 +134,9 @@ func TestCertificateValidation(t *testing.T) {
 		})
 	}
 	other, _ := testutil.Request(t, "wrong-key")
-	if _, err := pki.Validate(other, api.IssuerSpec{}, cert, ca, time.Now()); err == nil {
-		t.Fatal("accepted different public key")
+	other.Spec.Usages = []cmapi.KeyUsage{cmapi.UsageClientAuth}
+	if _, err := pki.Validate(other, api.IssuerSpec{}, cert, ca, time.Now()); err == nil || err.Error() != "certificate public key does not match CSR" {
+		t.Fatalf("expected key mismatch before usage mismatch, got %v", err)
 	}
 	mismatch := cr.DeepCopy()
 	mismatch.Spec.Usages = []cmapi.KeyUsage{cmapi.UsageClientAuth}
@@ -145,6 +149,119 @@ func TestCertificateValidation(t *testing.T) {
 	}
 	if _, err := pki.Validate(cr, api.IssuerSpec{}, cert, otherCA, time.Now()); err == nil {
 		t.Fatal("accepted broken chain")
+	}
+}
+
+func TestCertificateBasicConstraints(t *testing.T) {
+	for _, test := range []struct {
+		name              string
+		requestCA         bool
+		certificateCA     bool
+		basicConstraints  bool
+		unhandledCritical bool
+		valid             bool
+	}{
+		{name: "leaf without basic constraints", valid: true},
+		{name: "leaf with basic constraints", basicConstraints: true, valid: true},
+		{name: "unexpected CA", certificateCA: true, basicConstraints: true},
+		{name: "CA request without basic constraints", requestCA: true},
+		{name: "unsupported critical extension", unhandledCritical: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			cr, key := testutil.Request(t, "constraints")
+			cr.Spec.IsCA = test.requestCA
+			template, err := pki.Template(cr, api.IssuerSpec{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			now := time.Now().UTC().Truncate(time.Second)
+			parent := &x509.Certificate{
+				SerialNumber: big.NewInt(1), Subject: pkix.Name{CommonName: "Test CA"},
+				NotBefore: now.Add(-time.Hour), NotAfter: now.Add(time.Hour),
+				IsCA: true, BasicConstraintsValid: true, KeyUsage: x509.KeyUsageCertSign,
+			}
+			parentDER, err := x509.CreateCertificate(rand.Reader, parent, parent, &key.PublicKey, key)
+			if err != nil {
+				t.Fatal(err)
+			}
+			parent, err = x509.ParseCertificate(parentDER)
+			if err != nil {
+				t.Fatal(err)
+			}
+			template.SerialNumber = big.NewInt(2)
+			template.NotBefore, template.NotAfter = now.Add(-time.Minute), now.Add(30*time.Minute)
+			template.IsCA, template.BasicConstraintsValid = test.certificateCA, test.basicConstraints
+			if test.unhandledCritical {
+				template.ExtraExtensions = append(template.ExtraExtensions, pkix.Extension{
+					Id: asn1.ObjectIdentifier{1, 2, 3, 4}, Critical: true, Value: asn1.NullBytes,
+				})
+			}
+			der, err := x509.CreateCertificate(rand.Reader, template, parent, template.PublicKey, key)
+			if err != nil {
+				t.Fatal(err)
+			}
+			cert := string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}))
+			ca := string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: parentDER}))
+			trusted, err := pki.Validate(cr, api.IssuerSpec{CABundle: ca}, cert, ca, now)
+			if test.valid {
+				if err != nil || !trusted {
+					t.Fatalf("expected trusted certificate, trusted=%v err=%v", trusted, err)
+				}
+			} else if err == nil || err.Error() != "invalid certificate constraints or unsupported critical extensions" {
+				t.Fatalf("expected constraints error, got %v", err)
+			}
+		})
+	}
+}
+
+func TestCertificatePublicKeyEncoding(t *testing.T) {
+	cr, _ := testutil.Request(t, "key-encoding")
+	cert, _ := testutil.Bundle(t, cr)
+	block, _ := pem.Decode([]byte(cert))
+
+	decode := func(der []byte) []asn1.RawValue {
+		t.Helper()
+		var fields []asn1.RawValue
+		if rest, err := asn1.Unmarshal(der, &fields); err != nil || len(rest) != 0 {
+			t.Fatalf("decode ASN.1: %v", err)
+		}
+		return fields
+	}
+	encode := func(fields []asn1.RawValue) asn1.RawValue {
+		t.Helper()
+		der, err := asn1.Marshal(fields)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return asn1.RawValue{FullBytes: der}
+	}
+	fields := decode(block.Bytes)
+	tbs := decode(fields[0].FullBytes)
+	spki := decode(tbs[6].FullBytes)
+	algorithm := decode(spki[0].FullBytes)
+	// Go tolerates a trailing field in AlgorithmIdentifier, but re-marshaling
+	// the parsed public key omits it. Matching must not depend on those bytes.
+	algorithm = append(algorithm, asn1.RawValue{FullBytes: asn1.NullBytes})
+	spki[0] = encode(algorithm)
+	tbs[6] = encode(spki)
+	fields[0] = encode(tbs)
+	block.Bytes = encode(fields).FullBytes
+
+	parsed, err := x509.ParseCertificate(block.Bytes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	canonical, err := x509.MarshalPKIXPublicKey(parsed.PublicKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bytes.Equal(canonical, parsed.RawSubjectPublicKeyInfo) {
+		t.Fatal("fixture must have a noncanonical public key encoding")
+	}
+	// No chain is supplied: this exercises request matching, not trust or
+	// signature verification, since changing the TBS invalidates the signature.
+	if _, err := pki.Validate(cr, api.IssuerSpec{}, string(pem.EncodeToMemory(block)), "", time.Now()); err != nil {
+		t.Fatalf("rejected equivalent public key: %v", err)
 	}
 }
 func TestCSRValidation(t *testing.T) {
