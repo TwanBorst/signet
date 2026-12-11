@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"regexp"
+	"slices"
 	"strings"
 	"time"
 
@@ -376,6 +377,46 @@ func (s *Store) Mutate(ctx context.Context, uid, actor, action string, version i
 		return old, err
 	}
 	return s.Get(ctx, uid)
+}
+
+// RecordIssuanceWarnings atomically persists and audits new delivery warnings.
+func (s *Store) RecordIssuanceWarnings(ctx context.Context, uid string, warnings []string) error {
+	tx, err := s.Pool.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback(ctx)
+	r, err := read(tx.QueryRow(ctx, "SELECT "+columns+" FROM requests WHERE uid=$1 FOR UPDATE", uid))
+	if err != nil {
+		return err
+	}
+	if r.State != "uploaded" {
+		return Reject(409, "request is no longer awaiting delivery")
+	}
+	var added []string
+	for _, warning := range warnings {
+		if !slices.Contains(r.Warnings, warning) {
+			r.Warnings = append(r.Warnings, warning)
+			added = append(added, warning)
+		}
+	}
+	if len(added) == 0 {
+		return tx.Commit(ctx)
+	}
+	r.Version++
+	data, err := json.Marshal(r)
+	if err != nil {
+		return err
+	}
+	if _, err := tx.Exec(ctx, "UPDATE requests SET version=$2,data=$3,updated_at=now() WHERE uid=$1", uid, r.Version, data); err != nil {
+		return err
+	}
+	for _, warning := range added {
+		if err := audit(ctx, tx, uid, "system:controller", "issuance.warning", "success", warning); err != nil {
+			return err
+		}
+	}
+	return tx.Commit(ctx)
 }
 
 func (s *Store) Transition(ctx context.Context, uid, state, reason string) error {

@@ -6,9 +6,10 @@ package controller
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
+	"reflect"
+	"slices"
 	"time"
 
 	api "github.com/TwanBorst/signet/api/v1alpha1"
@@ -79,6 +80,15 @@ func policy(i issuerapi.Issuer) (api.IssuerSpec, error) {
 		return api.IssuerSpec{}, errors.New("unsupported issuer kind")
 	}
 }
+
+func samePolicy(a, b api.IssuerSpec) bool {
+	a.DNSNames = append([]string(nil), a.DNSNames...)
+	b.DNSNames = append([]string(nil), b.DNSNames...)
+	slices.Sort(a.DNSNames)
+	slices.Sort(b.DNSNames)
+	return reflect.DeepEqual(a, b)
+}
+
 func (c *Controller) Issuer(ctx context.Context, cr *cmapi.CertificateRequest) (issuerapi.Issuer, error) {
 	var i issuerapi.Issuer
 	ns := cr.Namespace
@@ -259,13 +269,23 @@ func (c *Controller) Sign(ctx context.Context, obj signer.CertificateRequestObje
 	if err != nil {
 		return pending("issuer policy unavailable")
 	}
-	a, _ := json.Marshal(current)
-	b, _ := json.Marshal(snap.Policy)
-	if string(i.GetUID()) != snap.IssuerUID || string(a) != string(b) || store.Fingerprint(&cr) != store.Fingerprint(&snap.Request) {
-		return c.fail(ctx, uid, "request or issuer policy changed; create a new CertificateRequest")
+	if store.Fingerprint(&cr) != store.Fingerprint(&snap.Request) {
+		return c.fail(ctx, uid, "request changed; create a new CertificateRequest")
 	}
 	if _, err := pki.Validate(&snap.Request, snap.Policy, r.Certificate, r.Chain, time.Now()); err != nil {
 		return c.fail(ctx, uid, err.Error())
+	}
+	var warnings []string
+	if string(i.GetUID()) != snap.IssuerUID {
+		warnings = append(warnings, "Issuer was replaced after this request was approved. The certificate was validated against the original issuer policy, not the current policy.")
+	}
+	if !samePolicy(current, snap.Policy) {
+		warnings = append(warnings, "Issuer policy changed after this request was approved. The certificate was validated against the original issuer policy, not the current policy.")
+	}
+	if len(warnings) != 0 {
+		if err := c.Store.RecordIssuanceWarnings(ctx, uid, warnings); err != nil {
+			return pending("durable issuance warning unavailable")
+		}
 	}
 	// Intent is committed before issuer-lib patches Kubernetes. A separate
 	// observer confirms issuance; crashes between systems never report success.

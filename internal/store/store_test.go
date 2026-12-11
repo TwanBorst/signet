@@ -99,3 +99,53 @@ func TestMigrationsRacesAndAuditOutage(t *testing.T) {
 		t.Fatalf("expected schema version read error with SQLSTATE, got %v", err)
 	}
 }
+
+func TestIssuanceWarningsAreAtomicAndDeduplicated(t *testing.T) {
+	s := testutil.DB(t)
+	ctx := context.Background()
+	cr, _ := testutil.Request(t, "issuance-warning")
+	testutil.Ensure(t, s, cr, api.IssuerSpec{}, "issuer-uid")
+	if _, err := s.Mutate(ctx, string(cr.UID), "operator", "upload", 1, func(r *store.Request) error {
+		r.State = "uploaded"
+		r.Warnings = []string{"existing"}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	var wg sync.WaitGroup
+	for range 8 {
+		wg.Go(func() {
+			if err := s.RecordIssuanceWarnings(ctx, string(cr.UID), []string{"issuer changed"}); err != nil {
+				t.Error(err)
+			}
+		})
+	}
+	wg.Wait()
+	r, err := s.Get(ctx, string(cr.UID))
+	if err != nil || len(r.Warnings) != 2 || r.Warnings[0] != "existing" || r.Warnings[1] != "issuer changed" {
+		t.Fatalf("unexpected warnings: %+v, err=%v", r.Warnings, err)
+	}
+	audits, err := s.Audits(ctx, string(cr.UID))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var count int
+	for _, audit := range audits {
+		if audit.Action == "issuance.warning" && audit.Detail == "issuer changed" {
+			count++
+		}
+	}
+	if count != 1 {
+		t.Fatalf("expected one warning audit, got %d", count)
+	}
+	if _, err := s.Pool.Exec(ctx, "ALTER TABLE audit RENAME TO audit_unavailable"); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.RecordIssuanceWarnings(ctx, string(cr.UID), []string{"another warning"}); err == nil {
+		t.Fatal("warning persisted without its audit")
+	}
+	after, err := s.Get(ctx, string(cr.UID))
+	if err != nil || len(after.Warnings) != 2 || after.Version != r.Version {
+		t.Fatalf("failed audit changed request: %+v, err=%v", after, err)
+	}
+}

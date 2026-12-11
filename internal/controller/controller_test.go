@@ -3,6 +3,7 @@ package controller_test
 import (
 	"context"
 	"errors"
+	"strings"
 	"testing"
 	"time"
 
@@ -142,5 +143,106 @@ func TestRejectedRequestRetainsDNSNames(t *testing.T) {
 	}
 	if request.State != "failed" || len(request.DNSNames) != 1 || request.DNSNames[0] != "app.example.com" {
 		t.Fatalf("rejected request: %+v", request)
+	}
+}
+
+func TestSignAfterIssuerPolicyChange(t *testing.T) {
+	for _, tt := range []struct {
+		name         string
+		dnsNames     []string
+		caBundle     string
+		issuerUID    types.UID
+		changeCSR    bool
+		invalidCert  bool
+		wantFailed   bool
+		wantWarnings []string
+	}{
+		{name: "reordered allowlist", dnsNames: []string{"internal.example", "example.com"}, issuerUID: "issuer-uid"},
+		{name: "changed allowlist", dnsNames: []string{"internal.example", "other.example"}, issuerUID: "issuer-uid", wantWarnings: []string{"Issuer policy changed"}},
+		{name: "removed allowlist entry", dnsNames: []string{"internal.example"}, issuerUID: "issuer-uid", wantWarnings: []string{"Issuer policy changed"}},
+		{name: "changed CA bundle", dnsNames: []string{"example.com", "internal.example"}, caBundle: "changed", issuerUID: "issuer-uid", wantWarnings: []string{"Issuer policy changed"}},
+		{name: "recreated issuer", dnsNames: []string{"example.com", "internal.example"}, issuerUID: "new-issuer-uid", wantWarnings: []string{"Issuer was replaced"}},
+		{name: "replacement and policy change", dnsNames: []string{"other.example"}, issuerUID: "new-issuer-uid", wantWarnings: []string{"Issuer was replaced", "Issuer policy changed"}},
+		{name: "changed request", dnsNames: []string{"example.com", "internal.example"}, issuerUID: "issuer-uid", changeCSR: true, wantFailed: true},
+		{name: "invalid certificate after policy change", dnsNames: []string{"other.example"}, issuerUID: "issuer-uid", invalidCert: true, wantFailed: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx := context.Background()
+			cr, _ := testutil.Request(t, "policy-change")
+			c, issuer := setup(t, cr)
+			issuer.Spec.DNSNames = []string{"example.com", "internal.example"}
+			if err := c.Client.Update(ctx, issuer); err != nil {
+				t.Fatal(err)
+			}
+			key := types.NamespacedName{Namespace: cr.Namespace, Name: cr.Name}
+			if _, err := c.Reconcile(ctx, ctrl.Request{NamespacedName: key}); err != nil {
+				t.Fatal(err)
+			}
+			var approved cmapi.CertificateRequest
+			if err := c.Reader.Get(ctx, key, &approved); err != nil {
+				t.Fatal(err)
+			}
+			cert, ca := testutil.Bundle(t, &approved)
+			if tt.invalidCert {
+				cert = "invalid certificate"
+			}
+			if _, err := c.Store.Mutate(ctx, string(cr.UID), "operator@example.com", "upload", 1, func(r *store.Request) error {
+				r.State, r.Certificate, r.Chain = "uploaded", cert, ca
+				r.Warnings = []string{"existing upload warning"}
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+
+			if tt.changeCSR {
+				approved.Spec.IsCA = true
+				if err := c.Client.Update(ctx, &approved); err != nil {
+					t.Fatal(err)
+				}
+			}
+			issuer.Spec.DNSNames = tt.dnsNames
+			issuer.Spec.CABundle = tt.caBundle
+			issuer.UID = tt.issuerUID
+			bundle, err := c.Sign(ctx, signer.CertificateRequestObjectFromCertificateRequest(&approved), issuer)
+			if tt.wantFailed {
+				var permanent signer.PermanentError
+				if !errors.As(err, &permanent) {
+					t.Fatalf("expected permanent error, got %v", err)
+				}
+				stored, getErr := c.Store.Get(ctx, string(cr.UID))
+				if getErr != nil || stored.State != "failed" {
+					t.Fatalf("expected failed state, got %q, err=%v", stored.State, getErr)
+				}
+			} else {
+				if err != nil || len(bundle.ChainPEM) == 0 {
+					t.Fatalf("expected certificate delivery, got err=%v", err)
+				}
+				if _, err := c.Sign(ctx, signer.CertificateRequestObjectFromCertificateRequest(&approved), issuer); err != nil {
+					t.Fatalf("repeated delivery failed: %v", err)
+				}
+				stored, getErr := c.Store.Get(ctx, string(cr.UID))
+				if getErr != nil || stored.State != "uploaded" || len(stored.Warnings) != 1+len(tt.wantWarnings) || stored.Warnings[0] != "existing upload warning" {
+					t.Fatalf("unexpected stored request: %+v, err=%v", stored, getErr)
+				}
+				for n, want := range tt.wantWarnings {
+					if !strings.Contains(stored.Warnings[n+1], want) || !strings.Contains(stored.Warnings[n+1], "original issuer policy") {
+						t.Fatalf("unexpected warning: %q", stored.Warnings[n+1])
+					}
+				}
+				audits, err := c.Store.Audits(ctx, string(cr.UID))
+				if err != nil {
+					t.Fatal(err)
+				}
+				var warningAudits int
+				for _, audit := range audits {
+					if audit.Action == "issuance.warning" {
+						warningAudits++
+					}
+				}
+				if warningAudits != len(tt.wantWarnings) {
+					t.Fatalf("got %d warning audits, want %d", warningAudits, len(tt.wantWarnings))
+				}
+			}
+		})
 	}
 }
