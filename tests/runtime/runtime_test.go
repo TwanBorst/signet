@@ -148,6 +148,9 @@ func TestChartRuntimeManualSigning(t *testing.T) {
 	}
 	success, failure, download := false, false, false
 	for _, a := range audits {
+		if a.Action == "reconcile.intent" {
+			t.Fatal("routine status reconciliation was audited")
+		}
 		if a.Actor == "operator@example.com" && a.Action == "upload" {
 			success = success || a.Outcome == "success"
 			failure = failure || a.Outcome == "failure"

@@ -397,9 +397,6 @@ func (c *Controller) Setup(ctx context.Context, mgr ctrl.Manager) error {
 			if _, err := c.Store.Get(ctx, string(r.GetUID())); err != nil {
 				return true, err
 			}
-			if err := c.Store.Record(ctx, string(r.GetUID()), "system:controller", "reconcile.intent", "success", "Eligible approved request status reconciliation"); err != nil {
-				return true, err
-			}
 			return false, nil
 		},
 	}
